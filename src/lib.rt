@@ -1,0 +1,785 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-mpt`: Pure-Rattle Modified Merkle Patricia Trie (`MPT`) & 256-bit Sparse Merkle Tree (`SMT`).
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Self-contained Keccak-256 (Ethereum padding `0x01..0x80`)
+//! - Hex-Prefix (HP) nibble compact encoding (Yellow Paper Appendix C)
+//! - Canonical RLP node encoding for Leaf, Extension & 17-element Branch nodes
+//! - `MptTrie`: `insert`, `get`, `remove`, `root_hash` (matches Ethereum empty root `0x56e81f17...`),
+//!   `generate_proof`, and stateless `verify_proof` (inclusion & non-inclusion)
+//! - `Smt256`: 256-level Sparse Merkle Tree with cached default hashes & inclusion/non-inclusion proofs.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+const RC: [u64; 24] = [
+    0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808A, 0x8000_0000_8000_8000,
+    0x0000_0000_0000_808B, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
+    0x0000_0000_0000_008A, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000A,
+    0x0000_0000_8000_808B, 0x8000_0000_0000_008B, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800A, 0x8000_0000_8000_000A,
+    0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+];
+
+const RHO: [u32; 24] = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+];
+
+const PI_IDX: [usize; 24] = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+];
+
+fn keccak_f1600(st: &mut [u64; 25]) {
+    for &rc in &RC {
+        let mut c = [0u64; 5];
+        for x in 0..5 {
+            c[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        }
+        for x in 0..5 {
+            let d = c[(x + 4) % 5] ^ c[(x + 1) % 5].rotate_left(1);
+            for y in 0..5 {
+                st[x + 5 * y] ^= d;
+            }
+        }
+        let mut cur = st[1];
+        for i in 0..24 {
+            let j = PI_IDX[i];
+            let tmp = st[j];
+            st[j] = cur.rotate_left(RHO[i]);
+            cur = tmp;
+        }
+        for y in 0..5 {
+            let b = [
+                st[5 * y],
+                st[5 * y + 1],
+                st[5 * y + 2],
+                st[5 * y + 3],
+                st[5 * y + 4],
+            ];
+            for x in 0..5 {
+                st[5 * y + x] = b[x] ^ ((!b[(x + 1) % 5]) & b[(x + 2) % 5]);
+            }
+        }
+        st[0] ^= rc;
+    }
+}
+
+/// Ethereum-standard Keccak-256 digest (`rate = 136`, domain byte `0x01`).
+pub fn keccak256(data: &[u8]) -> [u8; 32] {
+    let mut st = [0u64; 25];
+    let rate = 136usize;
+    let mut off = 0;
+    while off + rate <= data.len() {
+        for i in 0..(rate / 8) {
+            let base = off + i * 8;
+            st[i] ^= u64::from_le_bytes([
+                data[base], data[base + 1], data[base + 2], data[base + 3],
+                data[base + 4], data[base + 5], data[base + 6], data[base + 7],
+            ]);
+        }
+        keccak_f1600(&mut st);
+        off += rate;
+    }
+    let mut block = [0u8; 136];
+    let rem = data.len() - off;
+    block[..rem].copy_from_slice(&data[off..]);
+    block[rem] ^= 0x01;
+    block[rate - 1] ^= 0x80;
+    for i in 0..(rate / 8) {
+        let base = i * 8;
+        st[i] ^= u64::from_le_bytes([
+            block[base], block[base + 1], block[base + 2], block[base + 3],
+            block[base + 4], block[base + 5], block[base + 6], block[base + 7],
+        ]);
+    }
+    keccak_f1600(&mut st);
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&st[i].to_le_bytes());
+    }
+    out
+}
+
+/// Ethereum Yellow Paper empty MPT root (`Keccak-256(RLP("")) = 0x56e81f17...`).
+pub const EMPTY_TRIE_ROOT: [u8; 32] = [
+    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6,
+    0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
+    0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0,
+    0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+];
+
+/// Converts raw key bytes into 4-bit nibbles.
+pub fn bytes_to_nibbles(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(b >> 4);
+        out.push(b & 0x0F);
+    }
+    out
+}
+
+/// Yellow Paper Appendix C Hex-Prefix (HP) compact nibble encoding.
+pub fn hp_encode(nibbles: &[u8], is_leaf: bool) -> Vec<u8> {
+    let flag: u8 = if is_leaf { 2 } else { 0 };
+    let odd = (nibbles.len() & 1) == 1;
+    let mut out = Vec::with_capacity(nibbles.len() / 2 + 1);
+    if odd {
+        out.push(((flag + 1) << 4) | (nibbles[0] & 0x0F));
+        let mut i = 1;
+        while i < nibbles.len() {
+            out.push((nibbles[i] << 4) | (nibbles[i + 1] & 0x0F));
+            i += 2;
+        }
+    } else {
+        out.push(flag << 4);
+        let mut i = 0;
+        while i < nibbles.len() {
+            out.push((nibbles[i] << 4) | (nibbles[i + 1] & 0x0F));
+            i += 2;
+        }
+    }
+    out
+}
+
+pub fn hp_decode(compact: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let &first = compact.first()?;
+    let hi = first >> 4;
+    if hi > 3 {
+        return None;
+    }
+    let is_leaf = (hi & 2) != 0;
+    let odd = (hi & 1) != 0;
+    let mut nibs = Vec::new();
+    if odd {
+        nibs.push(first & 0x0F);
+    }
+    for &b in &compact[1..] {
+        nibs.push(b >> 4);
+        nibs.push(b & 0x0F);
+    }
+    Some((nibs, is_leaf))
+}
+
+fn rlp_encode_bytes(data: &[u8]) -> Vec<u8> {
+    if data.len() == 1 && data[0] < 0x80 {
+        return vec![data[0]];
+    }
+    let mut out = Vec::new();
+    if data.len() <= 55 {
+        out.push(0x80 + (data.len() as u8));
+    } else {
+        let len_be = encode_len_be(data.len());
+        out.push(0xB7 + (len_be.len() as u8));
+        out.extend_from_slice(&len_be);
+    }
+    out.extend_from_slice(data);
+    out
+}
+
+fn rlp_encode_list(items: &[Vec<u8>]) -> Vec<u8> {
+    let payload_len: usize = items.iter().map(|i| i.len()).sum();
+    let mut out = Vec::new();
+    if payload_len <= 55 {
+        out.push(0xC0 + (payload_len as u8));
+    } else {
+        let len_be = encode_len_be(payload_len);
+        out.push(0xF7 + (len_be.len() as u8));
+        out.extend_from_slice(&len_be);
+    }
+    for it in items {
+        out.extend_from_slice(it);
+    }
+    out
+}
+
+fn encode_len_be(n: usize) -> Vec<u8> {
+    let bytes = (n as u64).to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    bytes[first..].to_vec()
+}
+
+fn rlp_decode_list_items(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    if raw.is_empty() || raw[0] < 0xC0 {
+        return None;
+    }
+    let (start, payload_len) = if raw[0] <= 0xF7 {
+        (1usize, (raw[0] - 0xC0) as usize)
+    } else {
+        let ll = (raw[0] - 0xF7) as usize;
+        if 1 + ll > raw.len() {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &raw[1..1 + ll] {
+            l = (l << 8) | (b as usize);
+        }
+        (1 + ll, l)
+    };
+    if start + payload_len != raw.len() {
+        return None;
+    }
+    let mut pos = start;
+    let mut out = Vec::new();
+    while pos < raw.len() {
+        let b = raw[pos];
+        let end = if b < 0x80 {
+            pos + 1
+        } else if b <= 0xB7 {
+            pos + 1 + (b - 0x80) as usize
+        } else if b <= 0xBF {
+            let ll = (b - 0xB7) as usize;
+            if pos + 1 + ll > raw.len() {
+                return None;
+            }
+            let mut l = 0usize;
+            for &x in &raw[pos + 1..pos + 1 + ll] {
+                l = (l << 8) | (x as usize);
+            }
+            pos + 1 + ll + l
+        } else if b <= 0xF7 {
+            pos + 1 + (b - 0xC0) as usize
+        } else {
+            let ll = (b - 0xF7) as usize;
+            if pos + 1 + ll > raw.len() {
+                return None;
+            }
+            let mut l = 0usize;
+            for &x in &raw[pos + 1..pos + 1 + ll] {
+                l = (l << 8) | (x as usize);
+            }
+            pos + 1 + ll + l
+        };
+        if end > raw.len() {
+            return None;
+        }
+        out.push(raw[pos..end].to_vec());
+        pos = end;
+    }
+    Some(out)
+}
+
+fn rlp_decode_bytes_item(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let b = raw[0];
+    if b < 0x80 {
+        if raw.len() != 1 {
+            return None;
+        }
+        return Some(vec![b]);
+    }
+    if b <= 0xB7 {
+        let l = (b - 0x80) as usize;
+        if raw.len() != 1 + l {
+            return None;
+        }
+        return Some(raw[1..].to_vec());
+    }
+    if b <= 0xBF {
+        let ll = (b - 0xB7) as usize;
+        if 1 + ll > raw.len() {
+            return None;
+        }
+        let mut l = 0usize;
+        for &x in &raw[1..1 + ll] {
+            l = (l << 8) | (x as usize);
+        }
+        if raw.len() != 1 + ll + l {
+            return None;
+        }
+        return Some(raw[1 + ll..].to_vec());
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+enum MptNode {
+    Empty,
+    Leaf { path: Vec<u8>, value: Vec<u8> },
+    Extension { path: Vec<u8>, child: Box<MptNode> },
+    Branch { children: Vec<MptNode>, value: Option<Vec<u8>> },
+}
+
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn build_node(entries: &[(Vec<u8>, Vec<u8>)], depth: usize) -> MptNode {
+    if entries.is_empty() {
+        return MptNode::Empty;
+    }
+    if entries.len() == 1 {
+        return MptNode::Leaf {
+            path: entries[0].0[depth..].to_vec(),
+            value: entries[0].1.clone(),
+        };
+    }
+    let mut shared = entries[0].0.len() - depth;
+    for (k, _) in &entries[1..] {
+        let cp = common_prefix_len(&entries[0].0[depth..], &k[depth..]);
+        if cp < shared {
+            shared = cp;
+        }
+    }
+    if shared > 0 {
+        let ext_path = entries[0].0[depth..depth + shared].to_vec();
+        let child = build_node(entries, depth + shared);
+        return MptNode::Extension {
+            path: ext_path,
+            child: Box::new(child),
+        };
+    }
+    let mut buckets: Vec<Vec<(Vec<u8>, Vec<u8>)>> = vec![Vec::new(); 16];
+    let mut branch_val: Option<Vec<u8>> = None;
+    for (k, v) in entries {
+        if k.len() == depth {
+            branch_val = Some(v.clone());
+        } else {
+            buckets[k[depth] as usize].push((k.clone(), v.clone()));
+        }
+    }
+    let children: Vec<MptNode> = buckets.iter().map(|b| build_node(b, depth + 1)).collect();
+    MptNode::Branch {
+        children,
+        value: branch_val,
+    }
+}
+
+fn encode_node(node: &MptNode, is_root: bool, store: &mut BTreeMap<[u8; 32], Vec<u8>>) -> Vec<u8> {
+    let raw = match node {
+        MptNode::Empty => rlp_encode_bytes(&[]),
+        MptNode::Leaf { path, value } => {
+            let items = vec![
+                rlp_encode_bytes(&hp_encode(path, true)),
+                rlp_encode_bytes(value),
+            ];
+            rlp_encode_list(&items)
+        }
+        MptNode::Extension { path, child } => {
+            let child_ref = encode_node(child, false, store);
+            let items = vec![rlp_encode_bytes(&hp_encode(path, false)), child_ref];
+            rlp_encode_list(&items)
+        }
+        MptNode::Branch { children, value } => {
+            let mut items = Vec::with_capacity(17);
+            for ch in children {
+                items.push(encode_node(ch, false, store));
+            }
+            match value {
+                Some(v) => items.push(rlp_encode_bytes(v)),
+                None => items.push(rlp_encode_bytes(&[])),
+            }
+            rlp_encode_list(&items)
+        }
+    };
+    if is_root {
+        let h = keccak256(&raw);
+        store.insert(h, raw.clone());
+        raw
+    } else if raw.len() >= 32 {
+        let h = keccak256(&raw);
+        store.insert(h, raw);
+        rlp_encode_bytes(&h)
+    } else {
+        raw
+    }
+}
+
+/// Ethereum-compatible Modified Merkle Patricia Trie (`MptTrie`).
+#[derive(Clone, Debug, Default)]
+pub struct MptTrie {
+    kv: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+impl MptTrie {
+    pub fn new() -> MptTrie {
+        MptTrie { kv: BTreeMap::new() }
+    }
+
+    pub fn insert(&mut self, key: &[u8], value: &[u8]) {
+        self.kv.insert(key.to_vec(), value.to_vec());
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        self.kv.get(key).map(|v| v.as_slice())
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.kv.remove(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.kv.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kv.is_empty()
+    }
+
+    fn build_root_and_store(&self) -> ([u8; 32], BTreeMap<[u8; 32], Vec<u8>>) {
+        let mut store = BTreeMap::new();
+        if self.kv.is_empty() {
+            return (EMPTY_TRIE_ROOT, store);
+        }
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = self
+            .kv
+            .iter()
+            .map(|(k, v)| (bytes_to_nibbles(k), v.clone()))
+            .collect();
+        let root_node = build_node(&entries, 0);
+        let root_rlp = encode_node(&root_node, true, &mut store);
+        (keccak256(&root_rlp), store)
+    }
+
+    pub fn root_hash(&self) -> [u8; 32] {
+        self.build_root_and_store().0
+    }
+
+    /// Generates an RLP node proof list along the nibble path of `key`.
+    pub fn generate_proof(&self, key: &[u8]) -> Vec<Vec<u8>> {
+        let (root_h, store) = self.build_root_and_store();
+        if self.kv.is_empty() {
+            return Vec::new();
+        }
+        let nibs = bytes_to_nibbles(key);
+        let mut proof = Vec::new();
+        let mut cur_raw = match store.get(&root_h) {
+            Some(r) => r.clone(),
+            None => return proof,
+        };
+        let mut pos = 0usize;
+        loop {
+            proof.push(cur_raw.clone());
+            let Some(items) = rlp_decode_list_items(&cur_raw) else {
+                break;
+            };
+            if items.len() == 2 {
+                let Some(hp_bytes) = rlp_decode_bytes_item(&items[0]) else {
+                    break;
+                };
+                let Some((seg, is_leaf)) = hp_decode(&hp_bytes) else {
+                    break;
+                };
+                if is_leaf {
+                    break;
+                }
+                if pos + seg.len() > nibs.len() || nibs[pos..pos + seg.len()] != seg[..] {
+                    break;
+                }
+                pos += seg.len();
+                let next_ref = &items[1];
+                if let Some(h_bytes) = rlp_decode_bytes_item(next_ref) {
+                    if h_bytes.len() == 32 {
+                        let mut h = [0u8; 32];
+                        h.copy_from_slice(&h_bytes);
+                        match store.get(&h) {
+                            Some(next_raw) => cur_raw = next_raw.clone(),
+                            None => break,
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    cur_raw = next_ref.clone();
+                }
+            } else if items.len() == 17 {
+                if pos >= nibs.len() {
+                    break;
+                }
+                let child_ref = &items[nibs[pos] as usize];
+                pos += 1;
+                if child_ref == &[0x80] {
+                    break;
+                }
+                if let Some(h_bytes) = rlp_decode_bytes_item(child_ref) {
+                    if h_bytes.len() == 32 {
+                        let mut h = [0u8; 32];
+                        h.copy_from_slice(&h_bytes);
+                        match store.get(&h) {
+                            Some(next_raw) => cur_raw = next_raw.clone(),
+                            None => break,
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    cur_raw = child_ref.clone();
+                }
+            } else {
+                break;
+            }
+        }
+        proof
+    }
+}
+
+/// Statelessly verifies an MPT Merkle proof against `expected_root`.
+/// Returns `Ok(Some(value))` for valid inclusion, `Ok(None)` for valid non-inclusion, or `Err(())` if invalid.
+pub fn verify_mpt_proof(
+    expected_root: [u8; 32],
+    key: &[u8],
+    proof: &[Vec<u8>],
+) -> Result<Option<Vec<u8>>, ()> {
+    if expected_root == EMPTY_TRIE_ROOT {
+        return if proof.is_empty() { Ok(None) } else { Err(()) };
+    }
+    if proof.is_empty() {
+        return Err(());
+    }
+    let nibs = bytes_to_nibbles(key);
+    let mut pos = 0usize;
+    let mut expected_hash: Option<[u8; 32]> = Some(expected_root);
+    let mut expected_inline: Option<Vec<u8>> = None;
+
+    for node_rlp in proof {
+        if let Some(eh) = expected_hash {
+            if keccak256(node_rlp) != eh {
+                return Err(());
+            }
+        } else if let Some(ref ei) = expected_inline {
+            if node_rlp != ei {
+                return Err(());
+            }
+        } else {
+            return Err(());
+        }
+        let items = rlp_decode_list_items(node_rlp).ok_or(())?;
+        if items.len() == 2 {
+            let hp = rlp_decode_bytes_item(&items[0]).ok_or(())?;
+            let (seg, is_leaf) = hp_decode(&hp).ok_or(())?;
+            if is_leaf {
+                if nibs[pos..] == seg[..] {
+                    let val = rlp_decode_bytes_item(&items[1]).ok_or(())?;
+                    return Ok(Some(val));
+                }
+                return Ok(None);
+            }
+            if pos + seg.len() > nibs.len() || nibs[pos..pos + seg.len()] != seg[..] {
+                return Ok(None);
+            }
+            pos += seg.len();
+            if let Some(h_bytes) = rlp_decode_bytes_item(&items[1]) {
+                if h_bytes.len() == 32 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&h_bytes);
+                    expected_hash = Some(h);
+                    expected_inline = None;
+                } else {
+                    return Err(());
+                }
+            } else {
+                expected_hash = None;
+                expected_inline = Some(items[1].clone());
+            }
+        } else if items.len() == 17 {
+            if pos == nibs.len() {
+                let val = rlp_decode_bytes_item(&items[16]).ok_or(())?;
+                return Ok(if val.is_empty() { None } else { Some(val) });
+            }
+            let child = &items[nibs[pos] as usize];
+            pos += 1;
+            if child == &[0x80] {
+                return Ok(None);
+            }
+            if let Some(h_bytes) = rlp_decode_bytes_item(child) {
+                if h_bytes.len() == 32 {
+                    let mut h = [0u8; 32];
+                    h.copy_from_slice(&h_bytes);
+                    expected_hash = Some(h);
+                    expected_inline = None;
+                } else {
+                    return Err(());
+                }
+            } else {
+                expected_hash = None;
+                expected_inline = Some(child.clone());
+            }
+        } else {
+            return Err(());
+        }
+    }
+    Err(())
+}
+
+/// 256-level Sparse Merkle Tree (`Smt256`) with Keccak-256 domain separation.
+#[derive(Clone, Debug)]
+pub struct Smt256 {
+    leaves: BTreeMap<[u8; 32], Vec<u8>>,
+    empty_hashes: Vec<[u8; 32]>,
+}
+
+fn smt_hash_leaf(val: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(1 + val.len());
+    buf.push(0x00);
+    buf.extend_from_slice(val);
+    keccak256(&buf)
+}
+
+fn smt_hash_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+    let mut buf = [0u8; 65];
+    buf[0] = 0x01;
+    buf[1..33].copy_from_slice(left);
+    buf[33..65].copy_from_slice(right);
+    keccak256(&buf)
+}
+
+fn key_bit(key: &[u8; 32], depth: usize) -> bool {
+    let byte = key[depth / 8];
+    let shift = 7 - (depth % 8);
+    ((byte >> shift) & 1) == 1
+}
+
+impl Smt256 {
+    pub fn new() -> Smt256 {
+        let mut empty_hashes = Vec::with_capacity(257);
+        empty_hashes.push([0u8; 32]);
+        for _ in 0..256 {
+            let prev = *empty_hashes.last().unwrap();
+            empty_hashes.push(smt_hash_node(&prev, &prev));
+        }
+        Smt256 {
+            leaves: BTreeMap::new(),
+            empty_hashes,
+        }
+    }
+
+    pub fn update(&mut self, key: [u8; 32], value: Vec<u8>) {
+        self.leaves.insert(key, value);
+    }
+
+    fn compute_subtree(&self, items: &[([u8; 32], [u8; 32])], depth: usize) -> [u8; 32] {
+        if items.is_empty() {
+            return self.empty_hashes[256 - depth];
+        }
+        if depth == 256 {
+            return items[0].1;
+        }
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for &(k, h) in items {
+            if key_bit(&k, depth) {
+                right.push((k, h));
+            } else {
+                left.push((k, h));
+            }
+        }
+        let lh = self.compute_subtree(&left, depth + 1);
+        let rh = self.compute_subtree(&right, depth + 1);
+        smt_hash_node(&lh, &rh)
+    }
+
+    pub fn root(&self) -> [u8; 32] {
+        let items: Vec<([u8; 32], [u8; 32])> = self
+            .leaves
+            .iter()
+            .map(|(&k, v)| (k, smt_hash_leaf(v)))
+            .collect();
+        self.compute_subtree(&items, 0)
+    }
+
+    pub fn prove(&self, key: [u8; 32]) -> Vec<[u8; 32]> {
+        let items: Vec<([u8; 32], [u8; 32])> = self
+            .leaves
+            .iter()
+            .map(|(&k, v)| (k, smt_hash_leaf(v)))
+            .collect();
+        let mut siblings = Vec::with_capacity(256);
+        let mut cur = items;
+        for depth in 0..256 {
+            let bit = key_bit(&key, depth);
+            let mut same = Vec::new();
+            let mut other = Vec::new();
+            for &(k, h) in &cur {
+                if key_bit(&k, depth) == bit {
+                    same.push((k, h));
+                } else {
+                    other.push((k, h));
+                }
+            }
+            siblings.push(self.compute_subtree(&other, depth + 1));
+            cur = same;
+        }
+        siblings
+    }
+
+    pub fn verify(root: [u8; 32], key: [u8; 32], value: Option<&[u8]>, siblings: &[[u8; 32]]) -> bool {
+        if siblings.len() != 256 {
+            return false;
+        }
+        let mut acc = match value {
+            Some(v) => smt_hash_leaf(v),
+            None => [0u8; 32],
+        };
+        for depth in (0..256).rev() {
+            let sib = &siblings[depth];
+            acc = if key_bit(&key, depth) {
+                smt_hash_node(sib, &acc)
+            } else {
+                smt_hash_node(&acc, sib)
+            };
+        }
+        acc == root
+    }
+}
+
+impl Default for Smt256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ethereum_mpt_empty_root_proofs_and_smt256_verify() {
+        // Canonical Keccak-256("") and empty MPT root
+        let empty_k = keccak256(b"");
+        assert_eq!(empty_k[0], 0xc5);
+        assert_eq!(empty_k[1], 0xd2);
+        assert_eq!(keccak256(&[0x80]), EMPTY_TRIE_ROOT);
+
+        let mut trie = MptTrie::new();
+        assert_eq!(trie.root_hash(), EMPTY_TRIE_ROOT);
+
+        trie.insert(b"do", b"verb");
+        trie.insert(b"dog", b"puppy");
+        trie.insert(b"doge", b"coin");
+        trie.insert(b"horse", b"stallion");
+        let root = trie.root_hash();
+        assert_ne!(root, EMPTY_TRIE_ROOT);
+
+        for (k, v) in [
+            (b"do".as_slice(), b"verb".as_slice()),
+            (b"dog".as_slice(), b"puppy".as_slice()),
+            (b"doge".as_slice(), b"coin".as_slice()),
+            (b"horse".as_slice(), b"stallion".as_slice()),
+        ] {
+            let proof = trie.generate_proof(k);
+            assert_eq!(verify_mpt_proof(root, k, &proof), Ok(Some(v.to_vec())));
+        }
+        // Non-inclusion proof
+        let miss_proof = trie.generate_proof(b"dragon");
+        assert_eq!(verify_mpt_proof(root, b"dragon", &miss_proof), Ok(None));
+
+        // SMT-256 inclusion + non-inclusion
+        let mut smt = Smt256::new();
+        let k1 = keccak256(b"acct-1");
+        let k2 = keccak256(b"acct-2");
+        let k_missing = keccak256(b"acct-999");
+        smt.update(k1, b"balance=500".to_vec());
+        smt.update(k2, b"balance=900".to_vec());
+        let sroot = smt.root();
+        let p1 = smt.prove(k1);
+        assert!(Smt256::verify(sroot, k1, Some(b"balance=500"), &p1));
+        assert!(!Smt256::verify(sroot, k1, Some(b"balance=501"), &p1));
+        let pm = smt.prove(k_missing);
+        assert!(Smt256::verify(sroot, k_missing, None, &pm));
+    }
+}
